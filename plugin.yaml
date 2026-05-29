@@ -1,5 +1,5 @@
 name: hermes-markdown-extract
-version: 1.0.0
+version: 1.1.0
 description: "Free/no-key web extraction providers: markdown.new, Jina Reader, and a markdown.new→Jina fallback chain."
 author: what-name
 kind: backend

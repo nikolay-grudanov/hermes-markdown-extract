@@ -45,6 +45,23 @@ def _strip_preamble(markdown: str) -> str:
     return markdown.strip()
 
 
+# markdown.new occasionally emits enormous runs of separator characters when a
+# page's layout relies on HTML tables / rules — e.g. old table-based sites
+# (paulgraham.com) come back with tens of thousands of '-' chars, which can be
+# half the output. Collapse any run of 4+ identical rule chars down to a
+# standard 3-char rule, and squeeze runs of blank lines, so we never hand back
+# pages that are mostly filler. Valid markdown (`---` hr, `| --- |` table
+# separators) is preserved untouched.
+_RUNAWAY_RULE_RE = re.compile(r"([-=_~*])\1{3,}")
+_EXTRA_BLANKLINES_RE = re.compile(r"\n{3,}")
+
+
+def _normalize_markdown(markdown: str) -> str:
+    cleaned = _RUNAWAY_RULE_RE.sub(lambda m: m.group(1) * 3, markdown)
+    cleaned = _EXTRA_BLANKLINES_RE.sub("\n\n", cleaned)
+    return cleaned
+
+
 def _markdown_new_url(url: str) -> str:
     target = f"{_BASE_URL}/{url}"
     params: Dict[str, str] = {}
@@ -109,7 +126,7 @@ class MarkdownNewWebProvider(WebSearchProvider):
                     response = client.get(reader, headers=headers)
                     response.raise_for_status()
                     raw = response.text or ""
-                    content = _strip_preamble(raw)
+                    content = _normalize_markdown(_strip_preamble(raw))
                     title = _extract_title(raw)
                     results.append(
                         {
