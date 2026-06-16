@@ -86,7 +86,7 @@ class JinaReaderWebProvider(WebSearchProvider):
 
         timeout = httpx.Timeout(60.0, connect=15.0)
         results: List[Dict[str, Any]] = []
-        with httpx.Client(timeout=timeout, follow_redirects=True) as client:
+        with httpx.Client(timeout=timeout, follow_redirects=True, http2=True) as client:
             for url in urls:
                 parsed = urlparse(url)
                 if parsed.scheme not in {"http", "https"}:
