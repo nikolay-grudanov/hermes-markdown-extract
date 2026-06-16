@@ -15,6 +15,8 @@ from __future__ import annotations
 import logging
 import os
 import re
+import shutil
+import subprocess
 from typing import Any, Dict, List
 from urllib.parse import urlparse
 
@@ -23,6 +25,17 @@ from agent.web_search_provider import WebSearchProvider
 logger = logging.getLogger(__name__)
 
 _READER_BASE = os.getenv("JINA_READER_BASE_URL", "https://r.jina.ai").rstrip("/")
+
+
+def _is_plaintext_endpoint(base_url: str) -> bool:
+    """Detect plaintext http:// endpoints that need curl --http2-prior-knowledge.
+
+    httpx with http2=True only works over TLS (ALPN). For self-hosted Jina
+    Reader (which speaks HTTP/2 over plaintext h2c), we need curl's
+    --http2-prior-knowledge flag, since httpx/httpcore do not support
+    HTTP/2 prior knowledge for plaintext h2c.
+    """
+    return base_url.startswith("http://")
 
 
 def _reader_url(url: str) -> str:
@@ -73,9 +86,12 @@ class JinaReaderWebProvider(WebSearchProvider):
         return True
 
     def extract(self, urls: List[str], **kwargs: Any) -> List[Dict[str, Any]]:
-        """Extract markdown content for one or more URLs via r.jina.ai."""
-        import httpx
+        """Extract markdown content for one or more URLs via Jina Reader.
 
+        For plaintext http:// endpoints (self-hosted Jina OSS), uses
+        curl --http2-prior-knowledge since httpx cannot speak h2c prior
+        knowledge. For https:// endpoints, uses httpx with http2=True.
+        """
         headers = {
             "Accept": "text/plain, text/markdown;q=0.9, */*;q=0.8",
             "User-Agent": "Hermes-Agent/1.0 (+https://github.com/NousResearch/hermes-agent)",
@@ -84,8 +100,103 @@ class JinaReaderWebProvider(WebSearchProvider):
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
 
-        timeout = httpx.Timeout(60.0, connect=15.0)
         results: List[Dict[str, Any]] = []
+
+        if _is_plaintext_endpoint(_READER_BASE):
+            # Self-hosted Jina: httpx cannot do h2c prior knowledge.
+            # Use curl --http2-prior-knowledge which can.
+            curl_bin = shutil.which("curl")
+            if not curl_bin:
+                results.append(
+                    {
+                        "url": urls[0] if urls else "",
+                        "title": "",
+                        "content": "",
+                        "raw_content": "",
+                        "error": "curl not found in PATH; required for plaintext Jina endpoint",
+                        "metadata": {"provider": "jina"},
+                    }
+                )
+                return results
+
+            for url in urls:
+                parsed = urlparse(url)
+                if parsed.scheme not in {"http", "https"}:
+                    results.append(
+                        {
+                            "url": url,
+                            "title": "",
+                            "content": "",
+                            "raw_content": "",
+                            "error": "Jina Reader only supports http(s) URLs",
+                            "metadata": {"sourceURL": url},
+                        }
+                    )
+                    continue
+
+                reader = _reader_url(url)
+                cmd = [
+                    curl_bin,
+                    "--http2-prior-knowledge",
+                    "--silent",
+                    "--show-error",
+                    "--max-time", "60",
+                    "--connect-timeout", "15",
+                    "-H", f"Accept: {headers['Accept']}",
+                    "-H", f"User-Agent: {headers['User-Agent']}",
+                ]
+                if api_key:
+                    cmd.extend(["-H", f"Authorization: Bearer {api_key}"])
+                cmd.append(reader)
+
+                try:
+                    proc = subprocess.run(
+                        cmd,
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                    )
+                    if proc.returncode != 0:
+                        raise RuntimeError(
+                            f"curl exit {proc.returncode}: {proc.stderr.strip()[:200]}"
+                        )
+                    raw = proc.stdout or ""
+                    content = _strip_reader_preamble(raw)
+                    title = _extract_title(raw)
+                    results.append(
+                        {
+                            "url": url,
+                            "title": title,
+                            "content": content,
+                            "raw_content": content,
+                            "metadata": {
+                                "sourceURL": url,
+                                "readerURL": reader,
+                                "title": title,
+                                "provider": "jina",
+                            },
+                        }
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Jina Reader extract error for %s: %s", url, exc
+                    )
+                    results.append(
+                        {
+                            "url": url,
+                            "title": "",
+                            "content": "",
+                            "raw_content": "",
+                            "error": f"Jina Reader extract failed: {exc}",
+                            "metadata": {"sourceURL": url, "provider": "jina"},
+                        }
+                    )
+            return results
+
+        # Hosted Jina (https://): httpx with http2=True works fine (TLS + ALPN).
+        import httpx
+
+        timeout = httpx.Timeout(60.0, connect=15.0)
         with httpx.Client(timeout=timeout, follow_redirects=True, http2=True) as client:
             for url in urls:
                 parsed = urlparse(url)
